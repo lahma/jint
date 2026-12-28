@@ -378,4 +378,20 @@ internal static class PromiseOperations
     {
         PerformPromiseThen(engine, promise, new VoidPromiseContinuation(onFulfilled, onRejected));
     }
+
+    /// <summary>
+    /// <see cref="UponPromise(Engine, JsPromise, Action{JsValue}, Action{JsValue})"/> for the steps of a built-in that has to
+    /// settle a promise of its own: <paramref name="reject"/> rejects it when an exception ends one of the handlers. See
+    /// <see cref="SettlingContinuation"/>.
+    /// </summary>
+    internal static void UponPromise(
+        Engine engine,
+        JsPromise promise,
+        Action<JsValue> onFulfilled,
+        Action<JsValue> onRejected,
+        Action<JsValue> reject)
+    {
+        var steps = new VoidPromiseContinuation(onFulfilled, onRejected);
+        PerformPromiseThen(engine, promise, new SettlingContinuation(steps, engine.Realm, reject));
+    }
 }

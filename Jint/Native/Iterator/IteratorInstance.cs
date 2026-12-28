@@ -493,16 +493,25 @@ internal abstract partial class IteratorInstance : ObjectInstance
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static bool TryStartAsyncClose(ObjectInstance iterator, out JsValue innerResult)
     {
-        // Step 3: Let innerResult be Completion(GetMethod(iterator, "return")).
         ICallable? callable;
+        var completed = false;
         try
         {
+            // Step 3: Let innerResult be Completion(GetMethod(iterator, "return")).
             callable = iterator.GetMethod(CommonProperties.Return);
+
+            // Step 4.c: Set innerResult to Completion(Call(return, iterator)). The caller awaits it, and releases the native
+            // state once it has settled (CloseNativeStateAfterReturn).
+            innerResult = callable is null ? Undefined : callable.Call(iterator, Arguments.Empty);
+            completed = true;
         }
-        catch
+        finally
         {
-            ReleaseOnAbruptStart(iterator);
-            throw;
+            // No catch that throws again: iterators can close one another as deep as script likes.
+            if (!completed)
+            {
+                ReleaseOnAbruptStart(iterator);
+            }
         }
 
         if (callable is null)
@@ -510,20 +519,7 @@ internal abstract partial class IteratorInstance : ObjectInstance
             // Step 4.b: If return is undefined, return ? completion. A built-in iterator still releases its native
             // state, as a sync close does at the same step.
             CloseNatively(iterator, CompletionType.Normal);
-            innerResult = Undefined;
             return false;
-        }
-
-        // Step 4.c: Set innerResult to Completion(Call(return, iterator)). The caller awaits it, and releases the native
-        // state once it has settled (CloseNativeStateAfterReturn).
-        try
-        {
-            innerResult = callable.Call(iterator, Arguments.Empty);
-        }
-        catch
-        {
-            ReleaseOnAbruptStart(iterator);
-            throw;
         }
 
         return true;

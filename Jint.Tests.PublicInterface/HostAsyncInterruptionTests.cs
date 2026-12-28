@@ -22,6 +22,23 @@ public class HostAsyncInterruptionTests
     private const string PromiseJob = "The promise job was interrupted.";
     private const string Disposal = "The disposal was interrupted.";
 
+    private const string Numbers = "async function* numbers() { yield 1; yield 2; }";
+
+    private const string StopsInDone = """
+        var source = {
+            __proto__: AsyncIterator.prototype,
+            next() { return { get done() { stop(); return true; } }; },
+        };
+        """;
+
+    private const string StopsInTheSecondStep = """
+        var source = {
+            __proto__: AsyncIterator.prototype,
+            steps: 0,
+            next() { if (++this.steps === 2) stop(); return { value: 1, done: this.steps >= 2 }; },
+        };
+        """;
+
     /// <summary>
     /// A script with a function <c>work</c>. It returns a promise, and a job that has to settle this promise, or one that it
     /// waits for, runs <c>stop()</c>.
@@ -115,6 +132,43 @@ public class HostAsyncInterruptionTests
                 stack.defer(async () => { });
                 return stack.disposeAsync();
             }
+            """),
+        new("Array.fromAsync", PromiseJob, "var work = () => Array.fromAsync([1], stop);"),
+        new("Array.fromAsync that awaits what the mapper answered", PromiseJob, "var work = () => Array.fromAsync([1], stopsWhenAwaited);"),
+        new("Array.fromAsync of an async iterator", PromiseJob, $"{StopsInDone} var work = () => Array.fromAsync(source);"),
+        new("Array.fromAsync of an async iterator that stops later", PromiseJob, $"{StopsInTheSecondStep} var work = () => Array.fromAsync(source);"),
+        new("Array.fromAsync of an array-like", PromiseJob, "var work = () => Array.fromAsync({ length: 1, 0: 1 }, stop);"),
+        new("Array.fromAsync of an array-like that stops later", PromiseJob, "var work = () => Array.fromAsync({ length: 2, 0: 1, get 1() { stop(); } });"),
+        new("next of a map helper", PromiseJob, $"{Numbers} var work = () => numbers().map(stop).next();"),
+        new("next of a map helper that awaits what the mapper answered", PromiseJob, $"{Numbers} var work = () => numbers().map(stopsWhenAwaited).next();"),
+        new("next of a filter helper", PromiseJob, $"{Numbers} var work = () => numbers().filter(stop).next();"),
+        new("next of a filter helper that takes another step", PromiseJob, $"{StopsInTheSecondStep} var work = () => source.filter(() => false).next();"),
+        new("next of a take helper", PromiseJob, $"{StopsInDone} var work = () => source.take(1).next();"),
+        new("next of a drop helper", PromiseJob, $"{StopsInTheSecondStep} var work = () => source.drop(1).next();"),
+        new("next of a flatMap helper", PromiseJob, $"{Numbers} var work = () => numbers().flatMap(x => {{ stop(); return [x]; }}).next();"),
+        new("next of a flatMap helper with an inner iterator", PromiseJob, $"{Numbers} {StopsInTheSecondStep} var work = () => numbers().flatMap(() => source.drop(1)).next();"),
+        new("return of a flatMap helper", PromiseJob, """
+            var source = {
+                __proto__: AsyncIterator.prototype,
+                next() { return { value: 1, done: false }; },
+                return() { stop(); return { }; },
+            };
+            function work() { const helper = source.flatMap(() => [1, 2]); return helper.next().then(() => helper.return()); }
+            """),
+        new("reduce", PromiseJob, $"{Numbers} var work = () => numbers().reduce(stop);"),
+        new("toArray", PromiseJob, $"{StopsInTheSecondStep} var work = () => source.toArray();"),
+        new("forEach", PromiseJob, $"{Numbers} var work = () => numbers().forEach(stop);"),
+        new("forEach that awaits what the callback answered", PromiseJob, $"{Numbers} var work = () => numbers().forEach(stopsWhenAwaited);"),
+        new("some", PromiseJob, $"{Numbers} var work = () => numbers().some(stop);"),
+        new("every", PromiseJob, $"{Numbers} var work = () => numbers().every(stop);"),
+        new("find", PromiseJob, $"{Numbers} var work = () => numbers().find(stop);"),
+        new("find that closes its source", PromiseJob, """
+            var source = {
+                __proto__: AsyncIterator.prototype,
+                next() { return { value: 1, done: false }; },
+                return() { stop(); return { }; },
+            };
+            var work = () => source.find(() => true);
             """),
     ];
 
@@ -297,19 +351,127 @@ public class HostAsyncInterruptionTests
     }
 
     /// <summary>This limit drops all jobs that are left, but the promise is settled by then.</summary>
-    [Test]
-    public void AMemoryLimitRejectsThePromiseToo()
+    [TestCase("(async () => { await null; fill(); })()", AsyncFunction)]
+    [TestCase("Array.fromAsync([1], fill)", PromiseJob)]
+    [TestCase("Array.fromAsync({ length: 1 }, fill)", PromiseJob)]
+    [TestCase("numbers().map(fill).next()", PromiseJob)]
+    [TestCase("numbers().flatMap(fill).next()", PromiseJob)]
+    [TestCase("numbers().forEach(fill)", PromiseJob)]
+    public void AMemoryLimitRejectsThePromiseToo(string work, string message)
     {
         var engine = new Engine(static options => options.LimitMemory(16_000_000));
-        engine.Execute("""
+        engine.Execute($$"""
             var state = { };
-            async function work() { await null; const kept = []; for (;;) { kept.push(new Array(1000).fill(kept.length)); } }
+            {{Numbers}}
+            function fill() { const kept = []; for (;;) { kept.push(new Array(1000).fill(kept.length)); } }
             """);
 
-        var failure = Run(engine, "state.promise = work();");
+        var failure = Run(engine, $"state.promise = {work};");
         failure.Should().BeOfType<MemoryLimitExceededException>();
 
-        ShouldStandFor(FailureOfThePromise(engine), failure, AsyncFunction);
+        ShouldStandFor(FailureOfThePromise(engine), failure, message);
+    }
+
+    /// <summary>The limit is met in a job of <c>toArray</c>, which closes its source before the exception goes on.</summary>
+    [Test]
+    public void ALimitOfTheArraySizeRejectsThePromiseToo()
+    {
+        var engine = new Engine(static options => options.Constraints.MaxArraySize = 1);
+        engine.Execute($"var state = {{ }}; {Numbers}");
+
+        var failure = Run(engine, "state.promise = numbers().toArray();");
+        failure.Should().BeOfType<MemoryLimitExceededException>();
+
+        ShouldStandFor(FailureOfThePromise(engine), failure, PromiseJob);
+    }
+
+    /// <summary>
+    /// A helper has ended, as after a <c>throw</c>, and does not say that it still runs. Its source is left open, because no
+    /// script may run while the exception is on its way.
+    /// </summary>
+    [Test]
+    public void AnInterruptedHelperHasEnded(
+        [Values] Interruption interruption,
+        [Values(
+            "from(() => ({ value: 1 })).map(stop)",
+            "from(() => ({ value: 1 })).filter(stop)",
+            "from(() => ({ value: 1 })).flatMap(stop)",
+            "from(() => ({ get done() { stop(); } })).take(1)",
+            "from(() => ({ get done() { stop(); } })).drop(1)",
+            "from(stop).map(x => x)")] string helper)
+    {
+        var engine = InterruptibleEngine.Create(interruption);
+        engine.Execute($$"""
+            state.log = [];
+            var from = next => ({ __proto__: AsyncIterator.prototype, next, return() { state.log.push('closed'); return { }; } });
+            var helper = {{helper}};
+            """);
+
+        Run(engine, "helper.next();").ShouldBeTheInterruption(interruption);
+        engine.Execute("helper.next().then(r => { state.log.push(r.value, r.done); }, e => { state.log.push(e.message); });");
+        engine.Execute("helper.return().then(r => { state.log.push(r.value, r.done); }, e => { state.log.push(e.message); });");
+
+        engine.Evaluate("state.log.join()").AsString().Should().Be(",true,,true");
+    }
+
+    /// <summary>
+    /// The source of a helper can be a helper, and so on, so an exception from the innermost one passes as many levels as
+    /// script likes. It must not be thrown again from inside a handler at each of them: the stack keeps the frames below
+    /// until the handler ends, and the process ends with a stack overflow.
+    /// </summary>
+    [Test]
+    public void AnInterruptionPassesDeeplyNestedHelpers(
+        [Values] Interruption interruption,
+        [Values("inner.map(x => x)", "source(() => ({ value: 1 })).flatMap(() => inner)")] string level,
+        [Values("next", "return")] string method)
+    {
+        DedicatedThread.Run(() =>
+        {
+            var engine = InterruptibleEngine.Create(interruption);
+            engine.Execute($$"""
+                state.passes = true;
+                var source = next => ({ __proto__: AsyncIterator.prototype, next, return: stop });
+                var helper = source(() => { stop(); return { value: 1 }; });
+                for (let i = 0; i < 150; i++) { const inner = helper; helper = {{level}}; }
+                """);
+
+            // From here every level of flatMap has its inner iterator.
+            engine.Execute("helper.next();");
+            engine.Execute("state.passes = false;");
+
+            Run(engine, $"helper.{method}();").ShouldBeTheInterruption(interruption);
+
+            engine.Execute("helper.next().then(r => { state.done = r.done; });");
+            engine.Evaluate("state.done").AsBoolean().Should().BeTrue();
+        }, maxStackSize: 1024 * 1024);
+    }
+
+    /// <summary>
+    /// With <c>CatchClrExceptions</c> an exception of the host is one that script can catch, so it ends nothing but the
+    /// promise.
+    /// </summary>
+    [TestCase("Array.fromAsync(numbers)")]
+    [TestCase("AsyncIterator.from(numbers).toArray()")]
+    [TestCase("AsyncIterator.from(numbers).drop(1).next()")]
+    public void AnExceptionThatScriptMayCatchOnlyRejectsThePromise(string work)
+    {
+        var engine = new Engine(static options => options.CatchClrExceptions());
+        engine.SetValue("numbers", new FailsToGoOn());
+
+        engine.Execute($"var state = {{ }}; state.promise = {work};");
+
+        FailureOfThePromise(engine).Should().BeOfType<JavaScriptException>().Which.Message.Should().NotBe(PromiseJob);
+    }
+
+    private sealed class FailsToGoOn : IEnumerable<int>
+    {
+        public IEnumerator<int> GetEnumerator()
+        {
+            yield return 1;
+            throw new InvalidOperationException("secret of the host");
+        }
+
+        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
     }
 
     /// <summary>The generator has ended, as after a <c>throw</c>, and does not keep later requests waiting.</summary>
